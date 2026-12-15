@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+
+# working folders, kept on disk only
+/docs/
+/superpowers/
+/.superpowers/
+/research/
+/.claude/
+/dist/

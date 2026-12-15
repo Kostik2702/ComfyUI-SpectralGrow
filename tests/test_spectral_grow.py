@@ -1,0 +1,344 @@
+"""CPU tests: real comfy KSAMPLER and flow model sampling, an oracle denoiser in place of the network.
+
+run: <ComfyUI python> tests/test_spectral_grow.py     (set COMFY_ROOT when the pack is not inside ComfyUI/custom_nodes)
+"""
+import os
+import sys
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMFY = os.environ.get("COMFY_ROOT", os.path.normpath(os.path.join(HERE, "..", "..", "..")))
+sys.path.insert(0, COMFY)
+sys.path.insert(0, os.path.dirname(HERE))
+sys.argv = [sys.argv[0], "--cpu"]
+import comfy.options  # noqa: E402
+comfy.options.enable_args_parsing()
+import torch  # noqa: E402
+import comfy.latent_formats  # noqa: E402
+import comfy.model_sampling  # noqa: E402
+import comfy.patcher_extension as pe  # noqa: E402
+import comfy.samplers  # noqa: E402
+sys.argv = sys.argv[:1]
+torch.set_num_threads(8)
+
+from spectral_grow import grow, spectral, trace  # noqa: E402
+
+SIGMAS = torch.tensor([1.0, 0.97222, 0.9375, 0.89286, 0.83333, 0.75, 0.625, 0.41667, 0.0])
+
+
+class Sampling(comfy.model_sampling.ModelSamplingDiscreteFlow, comfy.model_sampling.CONST):
+    pass
+
+
+def randn(*shape, seed=0):
+    return torch.randn(shape, generator=torch.Generator().manual_seed(seed))
+
+
+class Oracle:
+    """Stands in for the CFGGuider: its denoised answer is the target image at the size it is asked for."""
+
+    def __init__(self, target, cond=None, control=None):
+        self.target, self.seen, self.cfg = target, [], 1.0
+        entry = {"model_conds": cond or {}}
+        if control is not None:
+            entry["control"] = control
+        self.conds = {"positive": [entry]}
+        sampling = Sampling()
+        self.inner_model = types.SimpleNamespace(
+            model_sampling=sampling, latent_format=comfy.latent_formats.Flux2(),
+            scale_latent_inpaint=lambda sigma, noise, latent_image, **kw: sampling.noise_scaling(sigma, noise, latent_image))
+        self.model_patcher = types.SimpleNamespace(model=self.inner_model, get_model_object=lambda name: sampling)
+
+    def __call__(self, x, sigma, model_options={}, seed=None):
+        self.seen.append((x.clone(), float(sigma[0])))
+        return spectral.resize(self.target, x.shape[-2:], pack=2)
+
+
+def run(wrapper, oracle, noise, sigmas=SIGMAS, latent=None, mask=None, callback=None, sampler="euler"):
+    ks = comfy.samplers.ksampler(sampler)
+    wrappers = [wrapper] if wrapper else []
+    ex = pe.WrapperExecutor.new_class_executor(ks.sample, ks, wrappers)
+    latent = torch.zeros_like(noise) if latent is None else latent
+    return ex.execute(oracle, sigmas, {"model_options": {}, "seed": 5}, callback, noise, latent, mask, True)
+
+
+class SpectralMath(unittest.TestCase):
+    def test_unpack_inverts_pack(self):
+        z = randn(1, 128, 6, 4)
+        self.assertEqual(tuple(spectral.unpack(z, 2).shape), (1, 32, 12, 8))
+        self.assertTrue(torch.equal(spectral.repack(spectral.unpack(z, 2), 2), z))
+
+    def test_unpack_matches_the_vae_order(self):
+        from einops import rearrange
+        z = randn(1, 128, 6, 4)
+        self.assertTrue(torch.equal(spectral.unpack(z, 2), rearrange(z, "b (c p q) i j -> b c (i p) (j q)", p=2, q=2)))
+
+    def test_low_band_of_white_noise_is_white(self):
+        low = spectral.low_band(randn(1, 128, 64, 64), (32, 32), pack=2)
+        self.assertEqual(tuple(low.shape), (1, 128, 32, 32))
+        self.assertAlmostEqual(float(low.std()), 1.0, delta=0.02)
+
+    def test_resize_keeps_a_flat_latent_flat(self):
+        out = spectral.resize(torch.full((1, 128, 8, 12), 0.7), (4, 6), pack=2)
+        self.assertTrue(torch.allclose(out, torch.full((1, 128, 4, 6), 0.7), atol=1e-5))
+
+    def test_aligned_sigma_matches_equation_s1(self):
+        self.assertAlmostEqual(spectral.aligned_sigma(0.75, 2.0), 2 * 0.75 / 1.75, places=7)
+
+    def test_expand_turns_a_small_flow_state_into_a_large_one(self):
+        # x0 has no frequency above the small grid, so the expanded state must be exactly (1-s)x0 + s*noise
+        small = randn(1, 128, 8, 8, seed=1)
+        x0 = spectral.resize(small, (16, 16), pack=2)
+        noise = randn(1, 128, 16, 16, seed=2)
+        s = 0.75
+        state = (1 - s) * small + s * spectral.low_band(noise, (8, 8), pack=2)
+        big, s2 = spectral.expand(state, s, noise, pack=2)
+        self.assertTrue(torch.allclose(big, (1 - s2) * x0 + s2 * noise, atol=1e-4))
+
+
+class Plan(unittest.TestCase):
+    def test_grows_at_the_first_sigma_at_or_below_the_threshold(self):
+        self.assertEqual(grow.switch_index(SIGMAS, 0.8), 5)
+        self.assertEqual(grow.switch_index(SIGMAS, 0.75), 5)
+
+    def test_no_switch_when_only_the_final_zero_is_below(self):
+        self.assertIsNone(grow.switch_index(SIGMAS, 0.2))
+
+    def test_small_size_keeps_whole_tokens_and_non_square_shape(self):
+        self.assertEqual(grow.small_size((96, 64), 0.5), (48, 32))
+        self.assertEqual(grow.small_size((93, 63), 0.5), (46, 32))
+
+
+class Wrapper(unittest.TestCase):
+    def setUp(self):
+        self.target = randn(1, 128, 16, 12, seed=3)
+        self.noise = randn(1, 128, 16, 12, seed=4)
+
+    def test_early_steps_run_small_and_late_steps_run_full_size(self):
+        o = Oracle(self.target)
+        out = run(grow.make_wrapper(0.5, 0.8), o, self.noise)
+        self.assertEqual([tuple(x.shape[-2:]) for x, _ in o.seen], [(8, 6)] * 5 + [(16, 12)] * 3)
+        self.assertTrue(torch.allclose(out, self.target, atol=1e-4))
+
+    def test_large_stage_starts_from_the_aligned_state(self):
+        o = Oracle(self.target)
+        run(grow.make_wrapper(0.5, 0.8), o, self.noise)
+        x, s = o.seen[5]
+        s2 = spectral.aligned_sigma(0.75, 2.0)
+        low = spectral.resize(spectral.resize(self.target, (8, 6), pack=2), (16, 12), pack=2)
+        self.assertAlmostEqual(s, s2, places=5)
+        self.assertTrue(torch.allclose(x, (1 - s2) * low + s2 * self.noise, atol=1e-3))
+
+    def test_progress_counts_every_step_once(self):
+        seen = []
+        run(grow.make_wrapper(0.5, 0.8), Oracle(self.target), self.noise,
+            callback=lambda i, x0, x, total: seen.append((i, total)))
+        self.assertEqual(seen, [(i, 8) for i in range(8)])
+
+    def test_multistep_sampler_works(self):
+        out = run(grow.make_wrapper(0.5, 0.8), Oracle(self.target), self.noise, sampler="res_multistep")
+        self.assertTrue(torch.allclose(out, self.target, atol=1e-3))
+
+    def assert_untouched(self, **kw):
+        oracle_kw = {k: kw.pop(k) for k in ("cond", "control") if k in kw}
+        threshold = kw.pop("threshold", 0.8)
+        a, b = Oracle(self.target, **oracle_kw), Oracle(self.target, **oracle_kw)
+        with self.assertLogs("SpectralGrow", "WARNING"):
+            out = run(grow.make_wrapper(0.5, threshold), a, self.noise, **kw)
+        self.assertTrue(torch.equal(out, run(None, b, self.noise, **kw)))
+        self.assertEqual({tuple(x.shape[-2:]) for x, _ in a.seen}, {(16, 12)})
+
+    def test_partial_denoise_falls_back_to_the_stock_run(self):
+        self.assert_untouched(sigmas=SIGMAS[4:], latent=self.target)
+
+    def test_inpaint_mask_falls_back_to_the_stock_run(self):
+        self.assert_untouched(mask=torch.ones(1, 1, 16, 12))
+
+    def test_size_bound_conditioning_falls_back_to_the_stock_run(self):
+        self.assert_untouched(cond={"c_concat": object()})
+
+    def test_controlnet_falls_back_to_the_stock_run(self):
+        self.assert_untouched(control=object())
+
+    def test_unreachable_threshold_falls_back_to_the_stock_run(self):
+        self.assert_untouched(threshold=0.1)
+
+
+class Turbo(unittest.TestCase):
+    def setUp(self):
+        self.target, self.noise = randn(1, 128, 16, 12, seed=3), randn(1, 128, 16, 12, seed=4)
+
+    def calls(self, sampler="euler", **kw):
+        o = Oracle(self.target)
+        out = run(grow.make_wrapper(0.5, 0.8, **kw), o, self.noise, sampler=sampler)
+        self.assertTrue(torch.allclose(out, self.target, atol=2e-3))
+        return [s for x, s in o.seen if x.shape[-2] == 8], [s for x, s in o.seen if x.shape[-2] == 16]
+
+    def test_a_two_call_sampler_finishes_its_step_before_the_latent_grows(self):
+        for name in ("heun", "exp_heun_2_x0", "exp_heun_2_x0_sde"):
+            with self.subTest(name):
+                small, large = self.calls(name)
+                self.assertEqual((len(small), len(large)), (10, 5))
+
+    def test_early_substeps_split_only_the_steps_on_the_small_latent(self):
+        small, large = self.calls(early_substeps=2)
+        plain_small, plain_large = self.calls()
+        self.assertEqual(len(small), 2 * len(plain_small))
+        self.assertEqual(large, plain_large)
+        for s in plain_small:
+            self.assertTrue(any(abs(s - t) < 1e-6 for t in small))
+
+    def test_shifted_tail_moves_every_remaining_step_by_the_same_ratio(self):
+        _, large = self.calls(tail="shifted")
+        want = [spectral.aligned_sigma(s, 2.0) for s in (0.75, 0.625, 0.41667)]
+        for a, b in zip(large, want):
+            self.assertAlmostEqual(a, b, places=4)
+
+    def test_renoise_puts_the_full_size_state_back_to_a_higher_sigma(self):
+        # plain: the latent grows at sigma 0.75, which becomes 0.857 at full size
+        o = Oracle(self.target)
+        out = run(grow.make_wrapper(0.5, 0.8, renoise=0.95), o, self.noise)
+        large = [(x, s) for x, s in o.seen if x.shape[-2] == 16]
+        _, plain = self.calls()
+        self.assertAlmostEqual(large[0][1], 0.95, places=4)
+        self.assertEqual([round(s, 4) for _, s in large[1:]], [round(s, 4) for s in plain])
+        left = (large[0][0] - 0.05 * self.target) / 0.95  # what is left without the picture is unit white noise
+        self.assertAlmostEqual(float(left.std()), 1.0, delta=0.03)
+        power = trace.ring_power(left, 1.0, 2)
+        power = power[power > 0]  # a latent this small leaves some rings empty
+        self.assertLess(float((power - 1).abs().max()), 0.35)
+        self.assertTrue(torch.allclose(out, self.target, atol=2e-3))
+
+    def test_renoise_below_the_sigma_of_the_growth_changes_nothing(self):
+        a = run(grow.make_wrapper(0.5, 0.8), Oracle(self.target), self.noise)
+        o = Oracle(self.target)
+        b = run(grow.make_wrapper(0.5, 0.8, renoise=0.5), o, self.noise)
+        self.assertTrue(torch.equal(a, b))
+        self.assertEqual(len([1 for x, _ in o.seen if x.shape[-2] == 16]), len(self.calls()[1]))
+
+    def test_progress_ends_at_the_last_step_with_substeps(self):
+        seen = []
+        run(grow.make_wrapper(0.5, 0.8, early_substeps=2), Oracle(self.target), self.noise,
+            callback=lambda i, x0, x, total: seen.append((i, total)))
+        self.assertEqual([i for i, _ in seen], list(range(13)))  # 5 steps in halves, then 3
+        self.assertEqual(seen[-1], (12, 13))
+
+
+def field(size, level, seed):
+    """A packed latent with power ~ 1/f^2 times exp(level * f): ``level`` sets how much fine detail it has."""
+    h, w = size[0] * 2, size[1] * 2
+    f = torch.sqrt(torch.fft.fftfreq(h)[:, None] ** 2 + torch.fft.fftfreq(w)[None] ** 2) / 0.5
+    amp = 0.5 / f.clamp(min=1 / 64) * torch.exp(level * f / 2)
+    z = torch.fft.ifft2(torch.fft.fft2(randn(1, 32, h, w, seed=seed), norm="ortho") * amp, norm="ortho").real
+    return spectral.repack(z, 2)
+
+
+SIDES = (0.5, 0.75)
+
+
+def synthetic_stats(size=(64, 48)):
+    """Calibration on twelve synthetic frames; the small latents are plain resizes (no VAE)."""
+    full, sides = [], {s: [] for s in SIDES}
+    for i in range(12):
+        z = field(size, -1.5 + 0.25 * i, seed=100 + i)
+        full.append(trace.ring_power(z, 1.0, 2).log())
+        for s in SIDES:
+            small = spectral.resize(z, (round(size[0] * s), round(size[1] * s)), 2)
+            sides[s].append(trace.ring_power(small, s, 2).log())
+    error = {s: torch.full((trace.RINGS + 1,), 0.01) for s in SIDES}
+    return trace.Stats.fit(torch.stack(full), {s: torch.stack(v) for s, v in sides.items()}, error)
+
+
+class Trace(unittest.TestCase):
+    def test_white_noise_has_unit_ring_power_at_any_side(self):
+        for side in (1.0, 0.5):
+            p = trace.ring_power(randn(1, 128, 48, 32), side, 2)
+            top = round(side * trace.RINGS)
+            self.assertTrue(torch.allclose(p[2:top + 1], torch.ones(top - 1), atol=0.1))
+
+    def test_a_vertical_stripe_pattern_does_not_count_as_detail(self):
+        wave = torch.cos(2 * torch.pi * 0.375 * torch.arange(64)).expand(1, 32, 96, 64)
+        z = randn(1, 128, 48, 32) + spectral.repack(wave.contiguous(), 2)
+        self.assertAlmostEqual(float(trace.ring_power(z, 1.0, 2)[24]), 1.0, delta=0.1)
+
+    def test_floor_inverts_the_transition_time(self):
+        for power in (0.1, 0.5, 3.0):
+            t = trace.transition_sigma(power, 0.04)
+            self.assertAlmostEqual(trace.noise_floor(t, 0.04), power, places=5)
+
+    def test_unseen_detail_is_inferred_from_the_small_noisy_latent(self):
+        stats, size, t = synthetic_stats(), (64, 48), 0.8
+        for level in (-1.4, 1.0):
+            x0 = field(size, level, seed=7)
+            small = spectral.resize(x0, (32, 24), 2)
+            x = (1 - t) * small + t * randn(*small.shape, seed=8)
+            got = stats.estimate(x, small, t, 0.5, 0.75, 2)
+            truth = float(trace.ring_power(x0, 1.0, 2)[round(0.75 * trace.RINGS)].log())
+            self.assertAlmostEqual(got, truth, delta=0.25)
+
+    def test_stats_survive_json(self):
+        import json
+        a = synthetic_stats()
+        b = trace.Stats.from_dict(json.loads(json.dumps(a.to_dict())))
+        x = field((32, 24), 0.0, seed=9)
+        self.assertAlmostEqual(a.estimate(x, x, 0.8, 0.5, 0.6, 2), b.estimate(x, x, 0.8, 0.5, 0.6, 2), places=4)
+
+    def test_shipped_statistics_load(self):
+        self.assertIsNotNone(trace.load_stats("flux2"))
+
+
+class Auto(unittest.TestCase):
+    def sizes(self, level, sampler="euler", sigmas=SIGMAS):
+        o = Oracle(field((64, 48), level, seed=11))
+        out = run(grow.make_wrapper(0.5, 0.8, "auto", 0.04, synthetic_stats()), o, randn(1, 128, 64, 48, seed=12),
+                  sampler=sampler, sigmas=sigmas)
+        self.assertEqual(tuple(out.shape), (1, 128, 64, 48))
+        self.assertTrue(torch.allclose(out, o.target, atol=2e-3))
+        return [x.shape[-2] for x, _ in o.seen]
+
+    def test_latent_only_grows_and_ends_at_full_size(self):
+        seen = self.sizes(0.0)
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual((seen[0], seen[-1], len(seen)), (32, 64, 8))
+
+    def test_detailed_frame_grows_earlier_than_a_smooth_one(self):
+        self.assertGreater(sum(self.sizes(1.2)), sum(self.sizes(-1.4)))
+
+    def test_other_samplers_run_in_auto_mode(self):
+        for name in ("res_multistep", "dpmpp_2m", "heun", "euler_ancestral", "er_sde", "exp_heun_2_x0_sde"):
+            with self.subTest(name):
+                self.assertEqual(self.sizes(0.0, sampler=name)[-1], 64)
+
+    def test_progress_counts_every_step_once_in_auto_mode(self):
+        seen = []
+        run(grow.make_wrapper(0.5, 0.8, "auto", 0.04, synthetic_stats()), Oracle(field((64, 48), 0.0, seed=11)),
+            randn(1, 128, 64, 48, seed=12), callback=lambda i, x0, x, total: seen.append((i, total)))
+        self.assertEqual(seen, [(i, 8) for i in range(8)])
+
+
+class Node(unittest.TestCase):
+    def test_node_patches_a_clone_only(self):
+        import importlib.util
+        root = os.path.dirname(HERE)
+        spec = importlib.util.spec_from_file_location("sg_pack", os.path.join(root, "__init__.py"),
+                                                      submodule_search_locations=[root])
+        pack = sys.modules["sg_pack"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pack)
+        node = pack.NODE_CLASS_MAPPINGS["SpectralGrow"]()
+        import comfy.model_patcher
+        cpu = torch.device("cpu")
+        model = comfy.model_patcher.ModelPatcher(torch.nn.Linear(1, 1), cpu, cpu)
+        kind = pe.WrappersMP.SAMPLER_SAMPLE
+        out = node.patch(model, 0.5, 0.8, True)[0]
+        self.assertEqual(len(out.get_all_wrappers(kind)), 1)
+        self.assertEqual(len(model.get_all_wrappers(kind)), 0)
+        self.assertEqual(len(node.patch(out, 0.5, 0.7, True)[0].get_all_wrappers(kind)), 1)
+        self.assertIs(node.patch(model, 0.5, 0.8, False)[0], model)
+        self.assertEqual(list(node.INPUT_TYPES()["required"]),
+                         ["model", "scale", "switch_sigma", "enabled", "mode", "tolerance", "early_substeps", "tail", "renoise"])
+        self.assertEqual(len(node.patch(model, 0.5, 0.8, True, "auto", 0.04)[0].get_all_wrappers(kind)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
