@@ -217,6 +217,26 @@ class Turbo(unittest.TestCase):
         self.assertTrue(torch.equal(a, b))
         self.assertEqual(len([1 for x, _ in o.seen if x.shape[-2] == 16]), len(self.calls()[1]))
 
+    # eight steps of the "normal" scheduler on MOSS-Image: the last one starts at sigma 0.0244
+    NORMAL = torch.tensor([1.0, 0.9679, 0.9264, 0.8706, 0.7914, 0.6705, 0.4631, 0.0244, 0.0])
+
+    def test_a_last_step_the_sampler_has_already_looked_at_costs_no_call(self):
+        # two-call samplers end a step with a call at the next sigma; "euler" does not and keeps its last call
+        for name, calls in (("exp_heun_2_x0_sde", 14), ("exp_heun_2_x0", 14), ("heun", 14), ("euler", 8)):
+            for mode in ("fixed", "auto"):
+                with self.subTest(name, mode=mode):
+                    o, seen = Oracle(self.target), []
+                    out = run(grow.make_wrapper(0.5, 0.8, mode=mode), o, self.noise, sigmas=self.NORMAL, sampler=name,
+                              callback=lambda i, x0, x, total: seen.append((i, total)))
+                    self.assertEqual(len(o.seen), calls)
+                    self.assertEqual([i for i, _ in seen], list(range(8)))
+                    self.assertTrue(torch.allclose(out, self.target, atol=1e-5))
+
+    def test_a_last_step_with_real_noise_left_keeps_its_call(self):
+        o = Oracle(self.target)
+        run(grow.make_wrapper(0.5, 0.8), o, self.noise, sampler="exp_heun_2_x0_sde")  # the last step starts at 0.417
+        self.assertEqual(len(o.seen), 15)
+
     def test_progress_ends_at_the_last_step_with_substeps(self):
         seen = []
         run(grow.make_wrapper(0.5, 0.8, early_substeps=2), Oracle(self.target), self.noise,

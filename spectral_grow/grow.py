@@ -18,6 +18,7 @@ from . import spectral, trace
 log = logging.getLogger("SpectralGrow")
 
 SIDE_STEPS = 16  # auto mode grows in sixteenths of the full side
+LAST_SIGMA = 0.03  # a last step from here or below only repeats the answer a second-order sampler has just had
 
 
 def switch_index(sigmas, threshold):
@@ -58,16 +59,27 @@ class _Grow(Exception):
         self.x = x
 
 
+class _Done(Exception):
+    """Raised instead of the last model call, when the model has already answered at that sigma."""
+
+    def __init__(self, x0):
+        super().__init__("done")
+        self.x0 = x0
+
+
 class _Stage:
     """The guider as the sampler of one stage sees it. Once armed, it stops the sampler at the first model call of the step
     that starts at the given sigma.
 
     A second-order sampler may call the model at that sigma to correct the step before it, so the calls are counted:
     ``per_step`` is the number of model calls per step, measured between two callbacks and kept across stages.
+
+    ``last``: sigma of a nearly noiseless last step. Such a sampler has already called the model there to finish the step
+    before; that answer is the result, and the second call at the same sigma is not made.
     """
 
-    def __init__(self, guider, per_step):
-        self._guider, self._sigma = guider, None
+    def __init__(self, guider, per_step, last=None):
+        self._guider, self._sigma, self._last, self._answer = guider, None, last, None
         self.per_step, self._calls, self._seen_callback = per_step, 0, False
 
     def step_started(self):
@@ -87,7 +99,12 @@ class _Stage:
         if at_sigma and self._calls >= (self.per_step or 1) - 1:
             raise _Grow(x)
         self._calls += 1
-        return self._guider(x, sigma, *args, **kwargs)
+        if self._last is None or abs(float(sigma.max()) - self._last) > 1e-4 * self._last:
+            return self._guider(x, sigma, *args, **kwargs)
+        if self._answer is not None:
+            raise _Done(self._answer)
+        self._answer = self._guider(x, sigma, *args, **kwargs)
+        return self._answer
 
 
 def fixed_policy(threshold):
@@ -157,7 +174,8 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
         latent = torch.zeros_like(stage_noise)
         path = ["%dx%d" % size]
         while True:
-            guard, grow_to = _Stage(guider, per_step), []
+            last = schedule[-2] if size == full and schedule[-1] == 0 and schedule[-2] <= LAST_SIGMA else None
+            guard, grow_to = _Stage(guider, per_step, last), []
 
             def step_callback(i, x0, x, _total, done=done, schedule=schedule, side=side, size=size, guard=guard,
                               grow_to=grow_to, own=frozenset(later), final=later[-2]):
@@ -177,6 +195,12 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                 args["seed"] += stage  # a stochastic sampler must not repeat the noise of an earlier stage
             try:
                 out = executor(guard, sigmas.new_tensor(schedule), args, step_callback, stage_noise, latent, None, disable_pbar)
+            except _Done as signal:
+                if callback is not None:
+                    total = done + len(schedule) - 1
+                    callback(total - 1, signal.x0, signal.x0, total)
+                log.info("[SpectralGrow] %s, last call saved", " -> ".join(path))
+                return signal.x0
             except _Grow as signal:
                 state = signal.x
             else:
