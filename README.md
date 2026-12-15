@@ -8,7 +8,7 @@
 
 The first denoising steps decide the layout, not the fine detail, so they do not need the full resolution. Spectral Grow runs them on a smaller latent and enlarges it while the sampler is still running.
 
-`1 node` · `KSampler, KSamplerAdvanced, SamplerCustomAdvanced` · `no extra packages` · `35 CPU tests`
+`1 node` · `KSampler, KSamplerAdvanced, SamplerCustomAdvanced` · `no extra packages` · `35 CPU tests` · [`MIT`](LICENSE)
 
 [Quick start](#quick-start) · [Speed](#speed) · [What it costs](#what-it-costs) · [Settings](#settings) · [How it works](#how-it-works) · [Limits](#limits) · [Development](#development)
 
