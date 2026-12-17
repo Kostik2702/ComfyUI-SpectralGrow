@@ -4,15 +4,15 @@
 
 # Spectral Grow for ComfyUI
 
-**One node that makes MOSS-Image with a turbo LoRA sample 1.5 to 1.7 times faster, with the samplers you already use.**
+**One node that makes MOSS-Image sample 1.4 to 1.9 times faster, with or without a turbo LoRA, using the samplers you already use.**
 
 The first denoising steps decide the layout, not the fine detail, so they do not need the full resolution. Spectral Grow runs them on a smaller latent and enlarges it while the sampler is still running.
 
-`1 node` · `KSampler, KSamplerAdvanced, SamplerCustomAdvanced` · `no extra packages` · `37 CPU tests` · [`MIT`](LICENSE)
+`1 node` · `KSampler, KSamplerAdvanced, SamplerCustomAdvanced` · `no extra packages` · `CPU tests` · [`MIT`](LICENSE)
 
 [Quick start](#quick-start) · [Speed](#speed) · [What it costs](#what-it-costs) · [Settings](#settings) · [How it works](#how-it-works) · [Limits](#limits) · [Development](#development)
 
-<sub>All people shown are fictional. Frames: MOSS-Image SFT with an 8-step turbo LoRA, 8 steps, CFG 1, one RTX 5090. Above: same prompt and seed, 1872 × 1408, `exp_heun_2_x0_sde` / `normal`.</sub>
+<sub>All people shown are fictional. Frames: MOSS-Image SFT on one RTX 5090, either with an 8-step turbo LoRA (8 steps, CFG 1) or without one (25 or 50 steps, CFG 2.5 or 3). Above: turbo LoRA, same prompt and seed, 1872 × 1408, `exp_heun_2_x0_sde` / `normal`.</sub>
 
 ## Quick start
 
@@ -41,7 +41,7 @@ The first denoising steps decide the layout, not the fine detail, so they do not
 
 ## Speed
 
-Sampling time of one image with the default settings:
+Sampling time of one image with the default settings. With an 8-step turbo LoRA, CFG 1:
 
 | Size | Steps | Sampler / scheduler | Without | With | Faster |
 |---|---|---|---|---|---|
@@ -53,6 +53,16 @@ Sampling time of one image with the default settings:
 
 > [!TIP]
 > Try `euler` / `simple` first. `exp_heun_2_x0_sde` calls the model twice per step, so it takes almost twice as long, and in our frames it gave smoother skin and paler hair.
+
+Without a turbo LoRA, 1536 × 1536:
+
+| Steps | CFG | Sampler / scheduler | Negative prompt | Without | With | Faster |
+|---|---|---|---|---|---|---|
+| 25 | 2.5 | `er_sde` / `simple` | yes | 35.3–36.9 s | 17.7–19.9 s | 1.9× |
+| 50 | 3 | `euler` / `simple` | empty | 52.8 s (three people) | 38.5 s | 1.4× |
+| 50 | 3 | `euler` / `simple` | empty | 64.2 s (street) | 37.0 s | 1.7× |
+
+The 25-step row covers 13 frames with the node and 13 without it, in seven scenes. The 50-step rows are single frames. All times are sampling only, without the pauses that let the card cool. 2048 × 2048 without a turbo LoRA was not measured.
 
 Text encoding, VAE decoding and a hires second pass take as long as before.
 
@@ -69,28 +79,39 @@ Text encoding, VAE decoding and a hires second pass take as long as before.
 > [!TIP]
 > Use the node to search for a frame and for most finished images. For a final close-up portrait, set `enabled` to off.
 
-These observations come from batches of up to ten images, not from a large study.
+**Without a turbo LoRA** (25 steps) we looked at a vase, three people and a street with a lettered sign, on three seeds each, and at a portrait, a forest, a fabric and a night street on one seed. The sign text was right on all three seeds and there were no double contours. On the one portrait compared, skin with the node looked slightly smoother, with fewer pores and freckles. It is a different face and one seed, so treat it as an observation.
+
+These observations come from batches of up to 13 images, not from a large study.
 
 ## Settings
 
 | Input | Default | What it does |
 |---|---|---|
-| `scale` | 0.5 | Side of the first latent relative to the final one. 0.75 was slower and no better. |
+| `scale` | 0.5 | Side of the first latent relative to the final one. 0.75 was slower and no better. In `auto` mode the first latent is never smaller than 0.5. |
 | `switch_sigma` | 0.8 | `fixed` mode only: the latent grows at the first step at or below this sigma. |
 | `enabled` | on | Off returns the model untouched. |
 | `mode` | `auto` | `auto` grows in stages, following the detail of the image being made. `fixed` makes one jump at `switch_sigma`. |
 | `tolerance` | 0.01 | `auto` mode only: how late the latent may grow. Higher is faster and leaves halos around edges. |
 | `early_substeps` | 1 | Splits the steps on the small latent. 2 made skin smoother, so leave it at 1. |
-| `tail` | `keep` | `shifted` moves the steps after the growth to a higher sigma. About 0.3 s faster, slightly less grain. |
-| `renoise` | 0 (off) | At full size, goes back up to this sigma and adds one full-size step. |
+| `tail` | `auto` | What happens to the steps after the growth. `auto` is `glide` with 16 steps or more and `keep` with fewer. `glide` spreads the sigma gap of the growth over all remaining steps. `keep` leaves the steps where the scheduler put them. `shifted` moves them to a higher sigma: on 8-step turbo schedules about 0.3 s faster, slightly less grain. |
+| `renoise` | -1 (auto) | At full size, goes back up to this sigma and adds one full-size step. `auto` is 0.90 with 16 steps or more and off with fewer. 0 is off. |
+| `cfg_until` | 0.6 | At full size, below this sigma the negative prompt is not computed, which saves time. 0 always computes it. No effect at CFG 1. |
+
+The negative prompt is always computed for the `*_cfg_pp` samplers, for Skip Layer Guidance's own calls, and when a pre-CFG function such as APG is attached.
+
+Skipping the negative prompt on the three-person frame (25 steps): 21.0 s with `cfg_until` 0 and 18.4 s with 0.6, with no visible difference in native crops. That was measured before `renoise` became automatic.
+
+Turbo schedules (CFG 1, under 16 steps) give the same picture as in the previous version: 4 of 4 GPU frames were bit-equal.
+
+Workflows saved with an earlier version keep their saved values, so `tail` `keep` and `renoise` 0 stay. For a long schedule set `tail` to `auto` and `renoise` to -1. They do get `cfg_until` 0.6, which changes the picture slightly at CFG above 1. Set it to 0 to get the old behaviour back.
 
 Where to start:
 
 | Goal | Change from the defaults |
 |---|---|
 | Most images | none |
-| More skin texture, about 1.6 s slower | `renoise` 0.90 |
-| The most texture the node can give | `renoise` 0.95, but check small text: it garbled one small sign |
+| More skin texture on a turbo schedule, about 1.6 s slower | `renoise` 0.90 (long schedules already use it) |
+| The most texture the node can give on a turbo schedule | `renoise` 0.95, but check small text: it garbled one small sign |
 | A final close-up portrait | `enabled` off |
 
 Raising `tolerance` saves another second or so, and smooth edges show the price:
@@ -106,7 +127,8 @@ At high noise levels only the coarse structure of an image stands out from the n
 1. Sampling starts on the low frequencies of the same noise the full-size run would use.
 2. After each step, `auto` estimates from the current state how much detail is about to emerge.
 3. When the small latent can no longer hold it, the node pauses the sampler between two steps and enlarges the state in the frequency domain. The new band is filled with noise, and sigma is corrected for the new size.
-4. The sampler continues with the remaining steps. Multistep samplers lose their history only at that moment.
+4. The sampler continues with the remaining steps. After the growth sigma goes up, so the next step would have to cross a larger gap. With 16 steps or more (`tail` `auto`) that gap is spread over all the steps that are left. On a 25-step schedule one step covered about five scheduler steps without this, and small lettering broke in `fixed` mode. With fewer steps the steps stay where the scheduler put them. Multistep samplers lose their history only at that moment.
+   Growing late can leave a double contour on a smooth scene, as on the white vase. One more full-size step from sigma 0.9 (`renoise`) redraws it, for about 1 s.
 5. Samplers that call the model twice per step have already seen the last, nearly noiseless sigma of the `normal` scheduler. The node reuses that answer instead of asking again, which saves about 0.9 s. The result differs by 0.3 of 255 on average.
 
 The idea comes from [Spectral Tracing](https://bchao1.github.io/spectral-tracing/) (arXiv 2612.12113). This is an independent implementation written from the paper, not the authors' code. It uses a much smaller calibration set of 11 images; the differences are listed at the top of `spectral_grow/trace.py`.
@@ -124,9 +146,9 @@ The node speeds up plain text-to-image. These runs pass through unchanged, and t
 
 | | |
 |---|---|
-| **Tried on the GPU** | MOSS-Image SFT; `euler` and `exp_heun_2_x0_sde`; the three sampler nodes named above |
-| **CPU tests only** | `heun`, `exp_heun_2_x0`, `res_multistep`, `dpmpp_2m`, `euler_ancestral`, `er_sde` |
-| **Not tried** | FLUX.2, other GPUs, sampling without a turbo LoRA |
+| **Tried on the GPU** | MOSS-Image SFT, with and without a turbo LoRA; `euler`, `exp_heun_2_x0_sde` and `er_sde`; the three sampler nodes named above |
+| **CPU tests only** | `heun`, `exp_heun_2_x0`, `res_multistep`, `dpmpp_2m`, `euler_ancestral` |
+| **Not tried** | FLUX.2, other GPUs, 2048 × 2048 without a turbo LoRA |
 
 ## Development
 

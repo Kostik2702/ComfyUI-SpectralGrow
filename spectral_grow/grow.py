@@ -2,8 +2,9 @@
 chosen sigma (fixed), or step by step with the detail this very image turns out to have (auto, see ``trace``).
 
 It sits on the MODEL, so every node that samples through ComfyUI's CFGGuider uses it (KSampler, KSamplerAdvanced,
-SamplerCustomAdvanced), with the sampler and the scheduler chosen there. The number of steps does not change. A run it
-cannot speed up safely goes through unchanged, with a warning.
+SamplerCustomAdvanced), with the sampler and the scheduler chosen there. The number of steps does not change, except that
+an active renoise adds one full-size step (the progress total goes up by one at that step). A run it cannot speed up
+safely goes through unchanged, with a warning.
 """
 import logging
 import math
@@ -11,13 +12,19 @@ import math
 import torch
 
 import comfy.latent_formats
+import comfy.model_patcher
 import comfy.model_sampling
+import comfy.patcher_extension
 
 from . import spectral, trace
 
 log = logging.getLogger("SpectralGrow")
 
 SIDE_STEPS = 16  # auto mode grows in sixteenths of the full side
+GLIDE_STEPS = 16  # "auto" tail glides from this many steps on
+# a late growth on a smooth scene leaves the edge drawn on the small latent beside the new one; one more full-size step
+# from this sigma redraws it (measured on MOSS-Image at 25 steps)
+AUTO_RENOISE = 0.9
 LAST_SIGMA = 0.03  # a last step from here or below only repeats the answer a second-order sampler has just had
 
 
@@ -107,6 +114,28 @@ class _Stage:
         return self._answer
 
 
+def negative_skipper(cfg_until, skipped):
+    """A CALC_COND_BATCH wrapper: below sigma ``cfg_until`` the negative prompt is not computed, the conditional answer
+    stands in for it (the same as CFG 1). Only a call of exactly two conds with both of them in it; a dual-CFG guider's three
+    conds and the one-cond calls of other guiders pass through, and so does the call of Skip Layer Guidance that has only the
+    negative. Everything that reads the real negative answer is left alone too: the samplers that set
+    ``disable_cfg1_optimization`` (the *_cfg_pp ones need it at CFG 1 as well) and any pre-CFG function (APG with momentum
+    adds a running average of the guidance). ``skipped[0]`` counts the calls where it fired."""
+    def wrapper(executor, model, conds, x_in, timestep, model_options):
+        needs_negative = model_options.get("disable_cfg1_optimization") or model_options.get("sampler_pre_cfg_function")
+        if (len(conds) != 2 or conds[0] is None or conds[1] is None or needs_negative
+                or float(timestep.max()) >= cfg_until - 1e-6):
+            return executor(model, conds, x_in, timestep, model_options)
+        skipped[0] += 1
+        out = executor(model, [conds[0], None], x_in, timestep, model_options)
+        return [out[0], out[0]]
+    return wrapper
+
+
+def skipped_note(count):
+    return ", negative prompt skipped in %d calls" % count if count else ""
+
+
 def fixed_policy(threshold):
     """Full size from the first step at or below ``threshold`` on."""
     return lambda x, x0, sigma, next_sigma, side: 1.0 if next_sigma <= threshold + 1e-6 else side
@@ -135,11 +164,45 @@ def split_steps(sigmas, parts):
     return out + sigmas[-2:]
 
 
-def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, early_substeps=1, tail="keep", renoise=0.0):
+def position(schedule, sigma):
+    """Fractional index of ``sigma`` in a decreasing ``schedule``, linear between its nodes."""
+    if sigma >= schedule[0]:
+        return 0.0
+    for k in range(len(schedule) - 1):
+        if schedule[k] >= sigma >= schedule[k + 1]:
+            span = schedule[k] - schedule[k + 1]
+            return k + (schedule[k] - sigma) / span if span > 0 else float(k)  # some schedulers round to equal sigmas
+    return float(len(schedule) - 1)
+
+
+def sigma_at(schedule, place):
+    k = max(0, min(int(math.floor(place)), len(schedule) - 2))
+    return schedule[k] + (schedule[k + 1] - schedule[k]) * (place - k)
+
+
+def glide(schedule, sigma, aligned, remaining):
+    """The sigmas of ``remaining`` after a growth. The growth lifts the step that started at ``sigma`` up to ``aligned``,
+    which leaves a gap of ``place - start`` scheduler steps in front of the first full-size step. The node j of n moves
+    down by that gap times (1 - j/n)^2: the gap is spread over all the steps left and the final zero stays at zero. A step at
+    or below LAST_SIGMA stays too: moving it up would cost the call a two-call sampler saves there."""
+    n = len(remaining)
+    gap = position(schedule, sigma) - position(schedule, aligned)
+    if gap <= 0:
+        return remaining
+    places = [position(schedule, s) - gap * (1.0 - (j + 1) / n) ** 2 for j, s in enumerate(remaining)]
+    return [sigma_at(schedule, q) if s > LAST_SIGMA else s for q, s in zip(places, remaining)]
+
+
+def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, early_substeps=1, tail="auto", renoise=0.0,
+                 cfg_until=0.0):
     """``early_substeps`` cuts the steps on the first, small latent; they cost little and decide composition and face.
     ``tail``: "keep" leaves the steps after a growth where the scheduler put them, "shifted" moves them up by the same
-    ratio as the sigma of the growth, so the first large step is not longer than the others.
-    ``renoise``: the state that has just reached full size goes back up to this sigma and gets one more full-size step."""
+    ratio as the sigma of the growth, so the first large step is not longer than the others. "glide" spreads the gap the
+    growth leaves in the schedule over all the steps after it. "auto" glides from GLIDE_STEPS steps on and keeps below.
+    ``renoise``: the state that has just reached full size goes back up to this sigma and gets one more full-size step.
+    0 = off, a negative value = auto: AUTO_RENOISE from GLIDE_STEPS steps on, off with fewer (turbo schedules).
+    ``cfg_until``: at full size, below this sigma the negative prompt is not computed (0 = always). The stage gets its own
+    copy of the model options for the wrapper that does it, so the MODEL and the caller's dicts never see it."""
     def wrapper(executor, guider, sigmas, extra_args, callback, noise, latent_image=None, denoise_mask=None, disable_pbar=False):
         def stock(reason):
             log.warning("[SpectralGrow] stock run: %s", reason)
@@ -157,6 +220,9 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
         table = (stats or trace.load_stats("flux2")) if auto and pack == 2 else None
         if auto and table is None:
             log.warning("[SpectralGrow] auto mode is calibrated for Flux 2 latents only, using switch_sigma %.3f", switch_sigma)
+        if table is not None and scale < table.sides[0] - 1e-6:
+            log.info("[SpectralGrow] auto mode: the first latent is never smaller than %.2f of the full side, "
+                     "scale %.2f is raised to it", table.sides[0], scale)
         if table is not None:
             if len(sigmas) < 4:
                 return stock("auto mode needs at least 3 steps")
@@ -167,12 +233,16 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             policy = fixed_policy(switch_sigma)
 
         later = [float(s) for s in sigmas]  # the steps as they are once the latent has grown
+        original = list(later)
+        # turbo models are distilled for the sigmas of their short schedule, so those stay; a long one loses several steps in one
+        gliding = tail == "glide" or (tail == "auto" and len(original) - 1 >= GLIDE_STEPS)
+        back_to = (AUTO_RENOISE if len(original) - 1 >= GLIDE_STEPS else 0.0) if renoise < 0 else renoise
         schedule = split_steps(later, early_substeps) if early_substeps > 1 else list(later)
         side = max(scale, table.sides[0]) if table is not None else scale
         size, done, stage, per_step = small_size(full, side), 0, 0, None
         stage_noise = spectral.low_band(noise, size, pack)
         latent = torch.zeros_like(stage_noise)
-        path = ["%dx%d" % size]
+        path, skipped = ["%dx%d" % size], [0]
         while True:
             last = schedule[-2] if size == full and schedule[-1] == 0 and schedule[-2] <= LAST_SIGMA else None
             guard, grow_to = _Stage(guider, per_step, last), []
@@ -193,20 +263,25 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             args = dict(extra_args)
             if args.get("seed") is not None:
                 args["seed"] += stage  # a stochastic sampler must not repeat the noise of an earlier stage
+            if size == full and cfg_until > 0:
+                args["model_options"] = comfy.model_patcher.create_model_options_clone(extra_args.get("model_options", {}))
+                comfy.patcher_extension.add_wrapper_with_key(
+                    comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, "spectral_grow", negative_skipper(cfg_until, skipped),
+                    args["model_options"], is_model_options=True)
             try:
                 out = executor(guard, sigmas.new_tensor(schedule), args, step_callback, stage_noise, latent, None, disable_pbar)
             except _Done as signal:
                 if callback is not None:
                     total = done + len(schedule) - 1
                     callback(total - 1, signal.x0, signal.x0, total)
-                log.info("[SpectralGrow] %s, last call saved", " -> ".join(path))
+                log.info("[SpectralGrow] %s, last call saved%s", " -> ".join(path), skipped_note(skipped[0]))
                 return signal.x0
             except _Grow as signal:
                 state = signal.x
             else:
                 if size != full:
                     return stock("this sampler never stopped at a step of the schedule, the fast run is discarded")
-                log.info("[SpectralGrow] %s", " -> ".join(path))
+                log.info("[SpectralGrow] %s%s", " -> ".join(path), skipped_note(skipped[0]))
                 return out
 
             index, side = grow_to
@@ -221,15 +296,17 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             if tail == "shifted":
                 ratio = math.sqrt(size[0] * size[1] / (old_size[0] * old_size[1]))
                 remaining = [spectral.aligned_sigma(s, ratio) for s in remaining]
+            elif gliding:
+                remaining = glide(original, sigma, aligned, remaining)
             later = schedule = [aligned] + remaining
-            if size == full and renoise > aligned + 1e-3:
+            if size == full and back_to > aligned + 1e-3:
                 # a CPU generator of its own: neither the start noise nor the sampler's noise may come back here
-                generator = torch.Generator().manual_seed((args.get("seed") or 0) + 0x5EED)
+                generator = torch.Generator().manual_seed(((args.get("seed") or 0) + 0x5EED) % 2 ** 64)
                 fresh = torch.randn(state.shape, generator=generator, dtype=torch.float32).to(state)
-                state = spectral.renoise(state, aligned, renoise, fresh)
-                later = schedule = [renoise] + schedule
-                path.append("back to sigma %.3f" % renoise)
-                aligned = renoise
+                state = spectral.renoise(state, aligned, back_to, fresh)
+                later = schedule = [back_to] + schedule
+                path.append("back to sigma %.3f" % back_to)
+                aligned = back_to
             # KSAMPLER starts from s*noise + (1-s)*latent: give it the latent that makes this equal to the expanded state
             latent = (state - aligned * stage_noise) / (1.0 - aligned)
 
