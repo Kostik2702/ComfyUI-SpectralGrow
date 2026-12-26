@@ -4,7 +4,7 @@
 
 # Spectral Grow for ComfyUI
 
-**One node that makes MOSS-Image sample 1.4 to 1.9 times faster, with or without a turbo LoRA, using the samplers you already use.**
+**One node that makes MOSS-Image sample 1.4 to 1.9 times faster, and Qwen-Image 2.1 1.4 to 1.8 times, with or without a turbo LoRA, using the samplers you already use.**
 
 The first denoising steps decide the layout, not the fine detail, so they do not need the full resolution. Spectral Grow runs them on a smaller latent and enlarges it while the sampler is still running.
 
@@ -66,6 +66,18 @@ The 25-step row covers 13 frames with the node and 13 without it, in seven scene
 
 Text encoding, VAE decoding and a hires second pass take as long as before.
 
+### Qwen-Image 2.1
+
+`euler` / `simple`, int8 model:
+
+| Size | Steps | CFG | Turbo LoRA | Without | With | Faster |
+|---|---|---|---|---|---|---|
+| 2048 × 2048 | 25 | 1 | no | 27.6 s | 16.4–18.5 s | 1.5–1.7× |
+| 2048 × 2048 | 8 | 1 | yes | 9.0–9.1 s | 6.5–6.7 s | 1.4× |
+| 1536 × 1536 | 25 | 2.5 | no | 23.5 s | 13.3 s | 1.8× |
+
+Six frames with the node in the first row, two in the second, one in the third. We saw no ghost contours in the 25-step frames; with the turbo LoRA one shop sign came out misspelled. Below 2048 × 2048 at CFG 1 the gain is small, and simply using 17 steps costs about the same.
+
 ## What it costs
 
 **Composition holds up.** In full-length scenes with one, two and three people, poses, clothes and interaction followed the prompt. One of four seeds of the three-person scene came out worse than without the node.
@@ -94,7 +106,7 @@ These observations come from batches of up to 13 images, not from a large study.
 | `tolerance` | 0.01 | `auto` mode only: how late the latent may grow. Higher is faster and leaves halos around edges. |
 | `early_substeps` | 1 | Splits the steps on the small latent. 2 made skin smoother, so leave it at 1. |
 | `tail` | `auto` | What happens to the steps after the growth. `auto` is `glide` with 16 steps or more and `keep` with fewer. `glide` spreads the sigma gap of the growth over all remaining steps. `keep` leaves the steps where the scheduler put them. `shifted` moves them to a higher sigma: on 8-step turbo schedules about 0.3 s faster, slightly less grain. |
-| `renoise` | -1 (auto) | At full size, goes back up to this sigma and adds one full-size step. `auto` is 0.90 with 16 steps or more and off with fewer. 0 is off. |
+| `renoise` | -1 (auto) | At full size, goes back up to this sigma and adds one full-size step. `auto` is 0.90 with 16 steps or more and off with fewer; on Qwen-Image 2.1 it is always 0.90. 0 is off. |
 | `cfg_until` | 0.6 | At full size, below this sigma the negative prompt is not computed, which saves time. 0 always computes it. No effect at CFG 1. |
 
 The negative prompt is always computed for the `*_cfg_pp` samplers, for Skip Layer Guidance's own calls, and when a pre-CFG function such as APG is attached.
@@ -131,6 +143,8 @@ At high noise levels only the coarse structure of an image stands out from the n
    Growing late can leave a double contour on a smooth scene, as on the white vase. One more full-size step from sigma 0.9 (`renoise`) redraws it, for about 1 s.
 5. Samplers that call the model twice per step have already seen the last, nearly noiseless sigma of the `normal` scheduler. The node reuses that answer instead of asking again, which saves about 0.9 s. The result differs by 0.3 of 255 on average.
 
+**Qwen-Image 2.1** needs one more thing. Its VAE latent of a half-size image differs from the half-size latent by 91 % of the variance, and that wrong structure stayed in the picture as ghost contours. The node corrects the small latent with a 3 × 3 convolution, fitted on 12 frames, before it grows; on frames left out of the fit the difference drops to 39 %.
+
 The idea comes from [Spectral Tracing](https://bchao1.github.io/spectral-tracing/) (arXiv 2612.12113). This is an independent implementation written from the paper, not the authors' code. It uses a much smaller calibration set of 11 images; the differences are listed at the top of `spectral_grow/trace.py`.
 
 ## Limits
@@ -142,11 +156,11 @@ The node speeds up plain text-to-image. These runs pass through unchanged, and t
 - ControlNet, area, mask and GLIGEN conditioning
 - models that are not plain flow matching
 
-`auto` is calibrated for Flux 2 latents, the format MOSS-Image uses. With other latent formats the node falls back to `fixed`.
+`auto` follows the image on Flux 2 latents, the format MOSS-Image uses. On Qwen-Image 2.1 it makes one jump from half size at sigma 0.68 and always uses `renoise` 0.90; `scale`, `switch_sigma` and `tolerance` have no effect there. With other latent formats the node falls back to `fixed`.
 
 | | |
 |---|---|
-| **Tried on the GPU** | MOSS-Image SFT, with and without a turbo LoRA; `euler`, `exp_heun_2_x0_sde` and `er_sde`; the three sampler nodes named above |
+| **Tried on the GPU** | MOSS-Image SFT, with and without a turbo LoRA; `euler`, `exp_heun_2_x0_sde` and `er_sde`; the three sampler nodes named above. Qwen-Image 2.1 with `euler` and `KSampler`, with and without a turbo LoRA |
 | **CPU tests only** | `heun`, `exp_heun_2_x0`, `res_multistep`, `dpmpp_2m`, `euler_ancestral` |
 | **Not tried** | FLUX.2, other GPUs, 2048 × 2048 without a turbo LoRA |
 
@@ -164,3 +178,4 @@ python tests/test_spectral_grow.py
 | `spectral_grow/spectral.py` | Resizing in the DCT domain, sigma correction, renoise |
 | `spectral_grow/trace.py` | The detail estimate behind `auto` |
 | `spectral_grow/stats_flux2.json` | Its calibration for Flux 2 latents |
+| `spectral_grow/map_qwen21.safetensors` | The correction of the small latent for Qwen-Image 2.1 |

@@ -890,6 +890,132 @@ class NegativePrompt(unittest.TestCase):
             self.assertIn(word, tip)
 
 
+class QwenOracle(Oracle):
+    """An Oracle with the Qwen-Image 2.1 latent: 64 channels, no token patch folded into them."""
+
+    def __init__(self, target):
+        super().__init__(target)
+        self.inner_model.latent_format = comfy.latent_formats.QwenImage21()
+        self.options = []
+
+    def __call__(self, x, sigma, model_options={}, seed=None):
+        self.seen.append((x.clone(), float(sigma[0])))
+        self.options.append(model_options)
+        return spectral.resize(self.target, x.shape[-2:], pack=1)
+
+
+class Latents(unittest.TestCase):
+    """One node for both latent formats: each gets its own token patch and its own statistics."""
+
+    def loaded(self, oracle, noise, **kw):
+        names, real = [], trace.load_stats
+
+        def spy(name):
+            names.append(name)
+            return real(name)
+        with unittest.mock.patch.object(trace, "load_stats", spy):
+            out = run(grow.make_wrapper(0.5, 0.8, "auto", 0.01), oracle, noise, **kw)
+        return names, out
+
+    def test_each_latent_format_loads_its_own_statistics(self):
+        flux = Oracle(field((64, 48), 0.0, seed=11))
+        names, out = self.loaded(flux, randn(1, 128, 64, 48, seed=12))
+        self.assertEqual(names, ["flux2"])
+        self.assertTrue(torch.allclose(out, flux.target, atol=2e-3))
+        qwen = QwenOracle(spectral.unpack(field((32, 24), 0.0, seed=11), 2).repeat(1, 2, 1, 1))
+        names, out = self.loaded(qwen, randn(1, 64, 64, 48, seed=12))
+        self.assertEqual(names, [])  # Qwen needs a resize map, not statistics
+        self.assertTrue(torch.allclose(out, qwen.target, atol=2e-3))
+        self.assertEqual((qwen.seen[0][0].shape[-2], qwen.seen[-1][0].shape[-2]), (32, 64))
+
+    def test_only_flux2_has_a_token_patch_in_its_channels(self):
+        self.assertEqual(grow.latent_kind(comfy.latent_formats.Flux2()), (2, "flux2", None))
+        self.assertEqual(grow.latent_kind(comfy.latent_formats.QwenImage21()), (1, None, "qwen21"))
+        self.assertEqual(grow.latent_kind(comfy.latent_formats.Flux()), (1, None, None))
+
+    def test_auto_mode_on_qwen_is_one_late_jump_from_half_size_with_renoise(self):
+        # 8 steps: SIGMAS reaches 0.68 at 0.625, the seventh step. The scale and switch_sigma widgets are not used
+        for scale, switch in ((0.5, 0.8), (0.75, 0.9)):
+            o, stages = QwenOracle(randn(1, 64, 64, 48, seed=3)), []
+            run(grow.make_wrapper(scale, switch, "auto", 0.01, renoise=-1.0), o, randn(1, 64, 64, 48, seed=4), stages=stages)
+            self.assertEqual([x.shape[-2] for x, _ in o.seen], [32] * 6 + [64] * 3)
+            self.assertAlmostEqual(stages[-1][0], 0.9, places=5)
+        o, stages = Oracle(field((64, 48), 0.0, seed=11)), []
+        run(grow.make_wrapper(0.5, 0.8, "auto", 0.01, renoise=-1.0), o, randn(1, 128, 64, 48, seed=12), stages=stages)
+        self.assertEqual(len(o.seen), 8)  # Flux 2 on a short schedule: no renoise, as before
+
+    def test_auto_mode_does_not_warn_on_qwen(self):
+        with self.assertNoLogs("SpectralGrow", "WARNING"):
+            run(grow.make_wrapper(0.5, 0.8, "auto", 0.01), QwenOracle(randn(1, 64, 64, 48, seed=3)), randn(1, 64, 64, 48, seed=4))
+
+    def test_an_unknown_latent_format_still_uses_the_fixed_switch(self):
+        o = QwenOracle(randn(1, 16, 16, 12, seed=3))
+        o.inner_model.latent_format = comfy.latent_formats.Flux()
+        with self.assertLogs("SpectralGrow", "WARNING") as logs:
+            run(grow.make_wrapper(0.5, 0.8, "auto", 0.01), o, randn(1, 16, 16, 12, seed=4))
+        self.assertIn("switch_sigma", logs.output[0])
+        self.assertEqual([x.shape[-2] for x, _ in o.seen], [8] * 5 + [16] * 3)
+
+    def test_odd_qwen_sizes_run(self):
+        o = QwenOracle(randn(1, 64, 91, 63, seed=3))
+        out = run(grow.make_wrapper(0.5, 0.8, "auto", 0.01), o, randn(1, 64, 91, 63, seed=4))
+        self.assertTrue(torch.allclose(out, o.target, atol=2e-3))
+
+    def test_the_fallback_prefix_cache_of_qwen_is_off_for_the_run_only(self):
+        # ComfyUI's PoseBranchCache raises when one run brings a second latent or batch size
+        for mode, cfg_until in (("fixed", 0.0), ("auto", 0.6)):
+            with self.subTest(mode=mode):
+                mine = {"transformer_options": {"qwen_image21_cache": {"device": "gpu", "dtype": "int8"}, "keep": 1}}
+                o = QwenOracle(randn(1, 64, 64, 48, seed=3))
+                run(grow.make_wrapper(0.5, 0.8, mode, 0.01, cfg_until=cfg_until), o, randn(1, 64, 64, 48, seed=4), model_options=mine)
+                self.assertEqual({m["transformer_options"]["qwen_image21_cache"]["device"] for m in o.options}, {"off"})
+                self.assertEqual({m["transformer_options"]["keep"] for m in o.options}, {1})
+                self.assertEqual(mine, {"transformer_options": {"qwen_image21_cache": {"device": "gpu", "dtype": "int8"}, "keep": 1}})
+
+    def first_full_state(self, weight, bias, mode="fixed", scale=0.5):
+        """The network answers at half size with half of (the resized target minus one); returns what the full stage starts from."""
+        o = QwenOracle(spectral.resize(randn(1, 64, 32, 24, seed=3), (64, 48), 1))
+        answer = QwenOracle.__call__
+
+        def distorted(self, x, sigma, **kw):
+            z = answer(self, x, sigma, **kw)
+            return z if x.shape[-2] == 64 else (z - 1.0) / 2
+        noise = randn(1, 64, 64, 48, seed=4)
+        with unittest.mock.patch.object(QwenOracle, "__call__", distorted), \
+                unittest.mock.patch.object(grow, "load_map", lambda name: (weight, bias)):
+            run(grow.make_wrapper(scale, 0.8, mode, 0.01), o, noise)
+        x, sigma = next((x, s) for x, s in o.seen if x.shape[-2] == 64)
+        return x, (1 - sigma) * o.target + sigma * noise, [x.shape[-2] for x, _ in o.seen]
+
+    def test_the_resize_map_repairs_the_small_latent_before_it_grows(self):
+        weight = torch.zeros(64, 64, 3, 3)
+        weight[range(64), range(64), 1, 1] = 2.0
+        for mode in ("fixed", "auto"):
+            with self.subTest(mode=mode):
+                got, want, sizes = self.first_full_state(weight, torch.ones(64), mode)
+                self.assertTrue(torch.allclose(got, want, atol=1e-3))
+                self.assertEqual(set(sizes), {32, 64})  # one jump: the map is fitted to the full size
+        off = torch.zeros(64, 64, 3, 3)
+        off[range(64), range(64), 1, 1] = 1.0
+        got, want, _ = self.first_full_state(off, torch.zeros(64))
+        self.assertFalse(torch.allclose(got, want, atol=1e-1))
+
+    def test_the_map_is_used_only_at_the_side_it_was_fitted_for(self):
+        with unittest.mock.patch.object(grow, "remap", side_effect=AssertionError("used")):
+            run(grow.make_wrapper(0.75, 0.8), QwenOracle(randn(1, 64, 64, 48, seed=3)), randn(1, 64, 64, 48, seed=4))
+
+    def test_only_qwen_has_a_map(self):
+        self.assertIsNone(grow.load_map("flux2"))
+        weight, bias = grow.load_map("qwen21")
+        self.assertEqual((tuple(weight.shape), tuple(bias.shape)), ((64, 64, 3, 3), (64,)))
+
+    def test_flux2_options_are_not_touched(self):
+        g = Real(randn(1, 128, 16, 12, seed=3))
+        fake_network(self, g)
+        run(grow.make_wrapper(0.5, 0.8), g, randn(1, 128, 16, 12, seed=4), model_options={"transformer_options": {}})
+        self.assertTrue(all("qwen_image21_cache" not in m.get("transformer_options", {}) for m in g.options))
+
+
 class Scale(unittest.TestCase):
     def test_auto_mode_raises_a_scale_below_the_calibrated_sides_and_says_so_once(self):
         target, noise = field((64, 48), 0.0, seed=11), randn(1, 128, 64, 48, seed=12)

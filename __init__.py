@@ -15,7 +15,8 @@ class SpectralGrow:
                                                   "this value. Lower = later = faster, with less time for fine detail."}),
             "enabled": ("BOOLEAN", {"default": True}),
             "mode": (["auto", "fixed"], {"default": "auto", "tooltip": "auto: the latent grows step by step with the detail of "
-                                         "this very image (switch_sigma is not used). fixed: one jump at switch_sigma."}),
+                                         "this very image (switch_sigma is not used); on Qwen-Image 2.1 one jump at sigma 0.68. "
+                                         "fixed: one jump at switch_sigma."}),
             "tolerance": ("FLOAT", {"default": 0.01, "min": 0.005, "max": 0.3, "step": 0.005,
                                     "tooltip": "auto mode: how late the latent may grow. Lower = earlier = slower and safer "
                                                "for small text, hard edges and fine texture. 0.02 and up can leave a halo "
@@ -29,7 +30,8 @@ class SpectralGrow:
                                            "the growth leaves in the schedule is spread over all the steps after it. shifted: "
                                            "they move to higher sigma together with the growth."}),
             "renoise": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 0.98, "step": 0.01,
-                                  "tooltip": "Below 0 (-1) = auto: 0.90 with 16 steps or more, off with fewer. 0 = off. Once at "
+                                  "tooltip": "Below 0 (-1) = auto: 0.90 with 16 steps or more, off with fewer (Qwen-Image 2.1: "
+                                             "always 0.90). 0 = off. Once at "
                                              "full size, go back up to this sigma with fresh noise and do one more full-size "
                                              "step. Redraws the double contour a late growth can leave on a smooth scene."}),
         }, "optional": {

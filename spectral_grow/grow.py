@@ -8,6 +8,7 @@ safely goes through unchanged, with a warning.
 """
 import logging
 import math
+import os
 
 import torch
 
@@ -15,6 +16,7 @@ import comfy.latent_formats
 import comfy.model_patcher
 import comfy.model_sampling
 import comfy.patcher_extension
+import comfy.utils
 
 from . import spectral, trace
 
@@ -26,6 +28,56 @@ GLIDE_STEPS = 16  # "auto" tail glides from this many steps on
 # from this sigma redraws it (measured on MOSS-Image at 25 steps)
 AUTO_RENOISE = 0.9
 LAST_SIGMA = 0.03  # a last step from here or below only repeats the answer a second-order sampler has just had
+
+
+# latent format -> (token patch folded into the channels, statistics of the auto mode, resize map). Looked up by name: an
+# older ComfyUI lacks some of them.
+LATENTS = {"Flux2": (2, "flux2", None), "QwenImage21": (1, None, "qwen21")}
+
+
+def latent_kind(latent_format):
+    """(pack, name of the statistics, name of the resize map) of a latent format; ``None`` where it has none."""
+    for name, kind in LATENTS.items():
+        cls = getattr(comfy.latent_formats, name, None)
+        if cls is not None and isinstance(latent_format, cls):
+            return kind
+    return 1, None, None
+
+
+MAP_SIDE = 0.5  # the resize map is fitted for this side only
+# auto mode with a resize map: one jump at the first step at or below this sigma, then AUTO_RENOISE at any number of steps
+# (measured on Qwen-Image 2.1: without the renoise the small latent shows through, with a turbo LoRA too)
+MAP_SIGMA = 0.68
+
+
+def load_map(name):
+    """The resize map of a latent format as (weight, bias), or ``None``. The VAE latent of a half-size image is not the
+    half-size latent: for Qwen-Image 2.1 the difference is 91 % of the variance, and the full-size model leaves that wrong
+    structure in the picture as ghost contours. A 3x3 convolution fitted on calibration frames brings it to 39 % (held-out
+    frames)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_%s.safetensors" % name)
+    if not os.path.exists(path):
+        return None
+    table = comfy.utils.load_torch_file(path)
+    return table["weight"], table["bias"]
+
+
+def remap(state, x0, sigma, resize_map):
+    """Replace the clean part of a small flow state, estimated by ``x0``, with its image under the resize map."""
+    weight, bias = (t.to(x0.device, torch.float32) for t in resize_map)
+    z = torch.nn.functional.pad(x0.float(), (weight.shape[-1] // 2,) * 4, mode="replicate")
+    return state + ((1.0 - sigma) * (torch.nn.functional.conv2d(z, weight, bias) - x0)).to(state)
+
+
+def without_prefix_cache(model_options):
+    """A copy of ``model_options`` that keeps Qwen-Image 2.1 off ComfyUI's fallback prompt cache (PoseBranchCache, used without
+    dynamic VRAM or when a node sets its device). That one compares tensors with ``list.remove`` and raises as soon as a run
+    brings a second latent size or batch size. The prompt is then computed on every step. The dynamic VRAM cache is chosen
+    before the sampler starts, copes with both, and stays on."""
+    options = comfy.model_patcher.create_model_options_clone(model_options)
+    transformer = options.setdefault("transformer_options", {})
+    transformer["qwen_image21_cache"] = dict(transformer.get("qwen_image21_cache", {}), device="off")
+    return options
 
 
 def switch_index(sigmas, threshold):
@@ -214,12 +266,21 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
         full = tuple(noise.shape[-2:])
         if small_size(full, scale) == full:
             return stock("the small size equals the full size")
-        pack = 2 if isinstance(guider.inner_model.latent_format, comfy.latent_formats.Flux2) else 1
+        pack, calibration, map_name = latent_kind(guider.inner_model.latent_format)
+        if map_name == "qwen21":
+            run_args = dict(extra_args, model_options=without_prefix_cache(extra_args.get("model_options", {})))
+        else:
+            run_args = extra_args
 
         auto = mode == "auto"
-        table = (stats or trace.load_stats("flux2")) if auto and pack == 2 else None
-        if auto and table is None:
-            log.warning("[SpectralGrow] auto mode is calibrated for Flux 2 latents only, using switch_sigma %.3f", switch_sigma)
+        table = (stats or trace.load_stats(calibration)) if auto and calibration else None
+        resize_map = load_map(map_name) if map_name else None
+        mapped = auto and resize_map is not None
+        if auto and table is None and not mapped:
+            log.warning("[SpectralGrow] auto mode is calibrated for Flux 2 and Qwen-Image 2.1 latents only, using switch_sigma %.3f", switch_sigma)
+        if mapped and abs(scale - MAP_SIDE) > 0.01:
+            log.info("[SpectralGrow] auto mode: this model always starts at %.2f of the full side, scale %.2f is not used",
+                     MAP_SIDE, scale)
         if table is not None and scale < table.sides[0] - 1e-6:
             log.info("[SpectralGrow] auto mode: the first latent is never smaller than %.2f of the full side, "
                      "scale %.2f is raised to it", table.sides[0], scale)
@@ -228,17 +289,22 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                 return stock("auto mode needs at least 3 steps")
             policy = auto_policy(table, tolerance, pack)
         else:
-            if switch_index(sigmas, switch_sigma) is None:
-                return stock("no step of this schedule is at or below switch_sigma %.3f" % switch_sigma)
-            policy = fixed_policy(switch_sigma)
+            threshold = MAP_SIGMA if mapped else switch_sigma
+            if switch_index(sigmas, threshold) is None:
+                return stock("no step of this schedule is at or below %s %.3f" % ("sigma" if mapped else "switch_sigma", threshold))
+            policy = fixed_policy(threshold)
 
         later = [float(s) for s in sigmas]  # the steps as they are once the latent has grown
         original = list(later)
         # turbo models are distilled for the sigmas of their short schedule, so those stay; a long one loses several steps in one
         gliding = tail == "glide" or (tail == "auto" and len(original) - 1 >= GLIDE_STEPS)
-        back_to = (AUTO_RENOISE if len(original) - 1 >= GLIDE_STEPS else 0.0) if renoise < 0 else renoise
+        back_to = (AUTO_RENOISE if len(original) - 1 >= GLIDE_STEPS or resize_map is not None else 0.0) if renoise < 0 else renoise
         schedule = split_steps(later, early_substeps) if early_substeps > 1 else list(later)
-        side = max(scale, table.sides[0]) if table is not None else scale
+        side = max(scale, table.sides[0]) if table is not None else MAP_SIDE if mapped else scale
+        if resize_map is not None and abs(side - MAP_SIDE) > 0.01:
+            log.warning("[SpectralGrow] scale %.2f: the correction for this model exists for %.2f only, expect ghost contours",
+                        side, MAP_SIDE)
+            resize_map = None
         size, done, stage, per_step = small_size(full, side), 0, 0, None
         stage_noise = spectral.low_band(noise, size, pack)
         latent = torch.zeros_like(stage_noise)
@@ -257,14 +323,14 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                     last_chance = schedule[i + 1] <= final + 1e-6
                     target = 1.0 if last_chance else policy(x, x0, schedule[i], schedule[i + 1], side)
                     if target > side and small_size(full, target) != size:
-                        grow_to.extend((i + 1, target))
+                        grow_to.extend((i + 1, target, x0))
                         guard.arm(schedule[i + 1])
 
-            args = dict(extra_args)
+            args = dict(run_args)
             if args.get("seed") is not None:
                 args["seed"] += stage  # a stochastic sampler must not repeat the noise of an earlier stage
             if size == full and cfg_until > 0:
-                args["model_options"] = comfy.model_patcher.create_model_options_clone(extra_args.get("model_options", {}))
+                args["model_options"] = comfy.model_patcher.create_model_options_clone(run_args.get("model_options", {}))
                 comfy.patcher_extension.add_wrapper_with_key(
                     comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, "spectral_grow", negative_skipper(cfg_until, skipped),
                     args["model_options"], is_model_options=True)
@@ -284,12 +350,14 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                 log.info("[SpectralGrow] %s%s", " -> ".join(path), skipped_note(skipped[0]))
                 return out
 
-            index, side = grow_to
+            index, side, answer = grow_to
             sigma, old_size, per_step = schedule[index], size, guard.per_step
             done += index
             stage += 1
             size = small_size(full, side)
             stage_noise = noise if size == full else spectral.low_band(noise, size, pack)
+            if resize_map is not None:
+                state = remap(state, answer, sigma, resize_map)
             state, aligned = spectral.expand(state, sigma, stage_noise, pack)
             path.append("%dx%d at step %d (sigma %.3f -> %.3f)" % (size + (done + 1, sigma, aligned)))
             remaining = [s for s in later if s < sigma - 1e-6]
