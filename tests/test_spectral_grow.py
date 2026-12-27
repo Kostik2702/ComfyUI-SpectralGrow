@@ -2,6 +2,7 @@
 
 run: <ComfyUI python> tests/test_spectral_grow.py     (set COMFY_ROOT when the pack is not inside ComfyUI/custom_nodes)
 """
+import math
 import os
 import sys
 import types
@@ -16,15 +17,17 @@ sys.argv = [sys.argv[0], "--cpu"]
 import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
 import torch  # noqa: E402
+import comfy.conds  # noqa: E402
 import comfy.latent_formats  # noqa: E402
 import comfy.model_patcher  # noqa: E402
 import comfy.model_sampling  # noqa: E402
 import comfy.patcher_extension as pe  # noqa: E402
 import comfy.samplers  # noqa: E402
+import comfy.utils  # noqa: E402
 sys.argv = sys.argv[:1]
 torch.set_num_threads(8)
 
-from spectral_grow import grow, spectral, trace  # noqa: E402
+from spectral_grow import grow, layout, spectral, trace  # noqa: E402
 
 SIGMAS = torch.tensor([1.0, 0.97222, 0.9375, 0.89286, 0.83333, 0.75, 0.625, 0.41667, 0.0])
 
@@ -176,8 +179,8 @@ class Plan(unittest.TestCase):
         self.assertIsNone(grow.switch_index(SIGMAS, 0.2))
 
     def test_small_size_keeps_whole_tokens_and_non_square_shape(self):
-        self.assertEqual(grow.small_size((96, 64), 0.5), (48, 32))
-        self.assertEqual(grow.small_size((93, 63), 0.5), (46, 32))
+        self.assertEqual(layout.Image(torch.zeros(1, 1, 96, 64), 2).small_size(0.5), (48, 32))
+        self.assertEqual(layout.Image(torch.zeros(1, 1, 93, 63), 2).small_size(0.5), (46, 32))
 
 
 class Wrapper(unittest.TestCase):
@@ -1014,6 +1017,125 @@ class Latents(unittest.TestCase):
         fake_network(self, g)
         run(grow.make_wrapper(0.5, 0.8), g, randn(1, 128, 16, 12, seed=4), model_options={"transformer_options": {}})
         self.assertTrue(all("qwen_image21_cache" not in m.get("transformer_options", {}) for m in g.options))
+
+
+class VideoOracle(Oracle):
+    """An Oracle with the packed MiniMax H3 latent (video + audio in one flat tensor). Like the real model, it cuts the pack
+    by the ``latent_shapes`` of its conditioning, so a stage whose shapes were not updated fails here."""
+
+    def __init__(self, video, audio, payload=None):
+        super().__init__(video)
+        self.audio, self.shapes = audio, [tuple(video.shape), tuple(audio.shape)]
+        self.inner_model.latent_format = comfy.latent_formats.MiniMaxH3AV()
+        self.inner_model.latent_shapes = self.shapes
+        self.conds["positive"][0]["model_conds"] = {
+            "latent_shapes": comfy.conds.CONDConstant(self.shapes), "minimax_payload": comfy.conds.CONDConstant(payload or {})}
+        self.sample_sigmas = []
+
+    def __call__(self, x, sigma, model_options={}, seed=None):
+        shapes = self.conds["positive"][0]["model_conds"]["latent_shapes"].cond
+        assert [tuple(s) for s in shapes] == [tuple(s) for s in self.inner_model.latent_shapes]
+        assert x.shape[-1] == sum(math.prod(s[1:]) for s in shapes)
+        video, audio = comfy.utils.unpack_latents(x, shapes)
+        self.seen.append((video.clone(), audio.clone(), float(sigma[0])))
+        self.sample_sigmas.append(model_options.get("transformer_options", {}).get("sample_sigmas"))
+        return comfy.utils.pack_latents([spectral.resize(self.target, video.shape[-2:], 1), self.audio])[0]
+
+
+class Video(unittest.TestCase):
+    """MiniMax H3 video: only the picture grows, the audio keeps its length and moves to the new sigma."""
+
+    def setUp(self):
+        self.target, self.audio = randn(1, 24, 7, 16, 12, seed=3), randn(1, 32, 2, 40, seed=6)
+        self.video_noise, self.audio_noise = randn(1, 24, 7, 16, 12, seed=4), randn(1, 32, 2, 40, seed=7)
+        self.noise = comfy.utils.pack_latents([self.video_noise, self.audio_noise])[0]
+        self.whole = comfy.utils.pack_latents([self.target, self.audio])[0]
+
+    def oracle(self, **kw):
+        return VideoOracle(self.target, self.audio, **kw)
+
+    def test_early_steps_run_on_a_smaller_picture_with_all_frames_and_all_audio(self):
+        for sampler in ("euler", "res_multistep", "heun"):
+            with self.subTest(sampler):
+                o = self.oracle()
+                out = run(grow.make_wrapper(0.5, 0.8), o, self.noise, sampler=sampler)
+                sizes = [tuple(v.shape[2:]) for v, _, _ in o.seen]
+                self.assertEqual((sizes[0], sizes[-1], set(sizes)), ((7, 8, 6), (7, 16, 12), {(7, 8, 6), (7, 16, 12)}))
+                self.assertEqual({tuple(a.shape) for _, a, _ in o.seen}, {(1, 32, 2, 40)})
+                self.assertTrue(torch.allclose(out, self.whole, atol=2e-3))
+
+    def test_both_streams_are_true_flow_states_at_the_new_sigma(self):
+        o = self.oracle()
+        run(grow.make_wrapper(0.5, 0.8), o, self.noise)
+        video, audio, s = next(c for c in o.seen if c[0].shape[-2] == 16)
+        self.assertAlmostEqual(s, spectral.aligned_sigma(0.75, 2.0), places=5)
+        low = spectral.resize(spectral.resize(self.target, (8, 6), 1), (16, 12), 1)
+        self.assertTrue(torch.allclose(video, (1 - s) * low + s * self.video_noise, atol=1e-3))
+        self.assertTrue(torch.allclose(audio, (1 - s) * self.audio + s * self.audio_noise, atol=1e-3))
+
+    def test_the_small_picture_keeps_whole_two_by_two_patches(self):
+        target, noise = randn(1, 24, 2, 26, 38, seed=3), randn(1, 24, 2, 26, 38, seed=4)
+        o = VideoOracle(target, self.audio)
+        run(grow.make_wrapper(0.5, 0.8), o, comfy.utils.pack_latents([noise, self.audio_noise])[0])
+        self.assertTrue(all(n % 2 == 0 for v, _, _ in o.seen for n in v.shape[-2:]))
+        self.assertLess(o.seen[0][0].shape[-2], 26)
+
+    def test_the_guider_gets_its_shapes_back(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                o = self.oracle()
+                conds = o.conds
+
+                def callback(i, x0, x, total):
+                    if fail:
+                        raise RuntimeError("stopped by the user")
+                try:
+                    run(grow.make_wrapper(0.5, 0.8), o, self.noise, callback=callback)
+                except RuntimeError:
+                    self.assertTrue(fail)
+                self.assertIs(o.conds, conds)
+                self.assertEqual(o.inner_model.latent_shapes, o.shapes)
+                self.assertEqual(o.conds["positive"][0]["model_conds"]["latent_shapes"].cond, o.shapes)
+
+    def test_previews_always_have_the_full_size(self):
+        seen = []
+        run(grow.make_wrapper(0.5, 0.8), self.oracle(), self.noise,
+            callback=lambda i, x0, x, total: seen.append((i, total, x0.shape, x.shape)))
+        self.assertEqual(seen, [(i, 8, self.noise.shape, self.noise.shape) for i in range(8)])
+
+    def test_each_stage_tells_the_model_its_own_schedule(self):
+        # the distilled output heads of a PDD LoRA are picked by the sigma's place in this schedule
+        o = self.oracle()
+        run(grow.make_wrapper(0.5, 0.8), o, self.noise)
+        for (_, _, sigma), schedule in zip(o.seen, o.sample_sigmas):
+            self.assertLess(float((schedule - sigma).abs().min()), 1e-5)
+
+    def test_renoise_and_glide_work_on_the_pack(self):
+        o = self.oracle()
+        out = run(grow.make_wrapper(0.5, 0.8, tail="glide", renoise=0.95), o, self.noise, sigmas=flow_schedule(20, 12.0))
+        self.assertTrue(torch.allclose(out, self.whole, atol=2e-3))
+        self.assertAlmostEqual(next(s for v, _, s in o.seen if v.shape[-2] == 16), 0.95, places=4)
+
+    def assert_stock(self, o, **kw):
+        with self.assertLogs("SpectralGrow", "WARNING") as logs:
+            out = run(grow.make_wrapper(0.5, 0.8), o, self.noise, **kw)
+        self.assertIn("stock run", logs.output[0])
+        self.assertEqual({v.shape[-2] for v, _, _ in o.seen}, {16})
+        self.assertTrue(torch.allclose(out, self.whole, atol=2e-3))
+
+    def test_keyframes_and_context_windows_stay_a_stock_run(self):
+        self.assert_stock(self.oracle(payload={"keyframes": [{"latent": self.target[:, :, :1]}]}))
+        self.assert_stock(self.oracle(), model_options={"context_handler": object()})
+
+    def test_references_do_not_stop_the_growth(self):
+        o = self.oracle(payload={"refs": [{"kind": "image", "latent": self.target[:, :, :1]}]})
+        run(grow.make_wrapper(0.5, 0.8), o, self.noise)
+        self.assertEqual(o.seen[0][0].shape[-2], 8)
+
+    def test_another_packed_model_stays_a_stock_run(self):
+        o = self.oracle()
+        o.inner_model.latent_format = comfy.latent_formats.LTXAV()
+        self.assert_stock(o)
 
 
 class Scale(unittest.TestCase):

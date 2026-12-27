@@ -18,7 +18,7 @@ import comfy.model_sampling
 import comfy.patcher_extension
 import comfy.utils
 
-from . import spectral, trace
+from . import layout as layouts, spectral, trace
 
 log = logging.getLogger("SpectralGrow")
 
@@ -88,25 +88,26 @@ def switch_index(sigmas, threshold):
     return None
 
 
-def small_size(size, scale):
-    return tuple(max(1, round(n * scale)) for n in size)
-
-
-def _blocker(guider, sigmas, noise, denoise_mask):
+def _blocker(guider, sigmas, layout, denoise_mask, model_options):
     """Why this run has to stay a stock run, or ``None``."""
     sampling = guider.inner_model.model_sampling
     if not isinstance(sampling, comfy.model_sampling.CONST) or getattr(sampling, "noise_scale", 1.0) != 1.0:
         return "the model is not a plain flow-matching model"
-    if noise.ndim != 4:
-        return "the latent is not an image latent"
+    if layout is None:
+        return "the latent is neither an image nor a MiniMax H3 video"
     if float(sigmas[0]) < 0.999:
         return "the run does not start from pure noise (denoise below 1 or a later start step)"
     if denoise_mask is not None:
         return "the latent has a noise mask"
+    if isinstance(layout, layouts.H3Video) and model_options.get("context_handler") is not None:
+        return "context windows cut the latent at its full size"
     for entries in guider.conds.values():
         for c in entries:
             if "c_concat" in c.get("model_conds", {}) or any(c.get(k) is not None for k in ("control", "area", "mask", "gligen")):
                 return "the conditioning is tied to the full latent size (control, area, mask or concat)"
+            payload = getattr(c.get("model_conds", {}).get("minimax_payload"), "cond", None) or {}
+            if payload.get("keyframes"):
+                return "the first, last or guide frames are tied to the full latent size"
     return None
 
 
@@ -260,13 +261,14 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             log.warning("[SpectralGrow] stock run: %s", reason)
             return executor(guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
 
-        reason = _blocker(guider, sigmas, noise, denoise_mask)
+        pack, calibration, map_name = latent_kind(guider.inner_model.latent_format)
+        layout = layouts.find(guider, noise, pack)
+        reason = _blocker(guider, sigmas, layout, denoise_mask, extra_args.get("model_options", {}))
         if reason:
             return stock(reason)
-        full = tuple(noise.shape[-2:])
-        if small_size(full, scale) == full:
+        full = layout.full
+        if layout.small_size(scale) == full:
             return stock("the small size equals the full size")
-        pack, calibration, map_name = latent_kind(guider.inner_model.latent_format)
         if map_name == "qwen21":
             run_args = dict(extra_args, model_options=without_prefix_cache(extra_args.get("model_options", {})))
         else:
@@ -305,8 +307,8 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             log.warning("[SpectralGrow] scale %.2f: the correction for this model exists for %.2f only, expect ghost contours",
                         side, MAP_SIDE)
             resize_map = None
-        size, done, stage, per_step = small_size(full, side), 0, 0, None
-        stage_noise = spectral.low_band(noise, size, pack)
+        size, done, stage, per_step = layout.small_size(side), 0, 0, None
+        stage_noise = layout.low_band(noise, size)
         latent = torch.zeros_like(stage_noise)
         path, skipped = ["%dx%d" % size], [0]
         while True:
@@ -317,12 +319,12 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                               grow_to=grow_to, own=frozenset(later), final=later[-2]):
                 guard.step_started()
                 if callback is not None:
-                    callback(done + i, x0, x, done + len(schedule) - 1)
+                    callback(done + i, layout.preview(x0, size), layout.preview(x, size), done + len(schedule) - 1)
                 # never at a substep: that would add a step on a larger latent
                 if size != full and not grow_to and schedule[i + 1] > 0 and schedule[i + 1] in own:
                     last_chance = schedule[i + 1] <= final + 1e-6
                     target = 1.0 if last_chance else policy(x, x0, schedule[i], schedule[i + 1], side)
-                    if target > side and small_size(full, target) != size:
+                    if target > side and layout.small_size(target) != size:
                         grow_to.extend((i + 1, target, x0))
                         guard.arm(schedule[i + 1])
 
@@ -334,8 +336,11 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
                 comfy.patcher_extension.add_wrapper_with_key(
                     comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, "spectral_grow", negative_skipper(cfg_until, skipped),
                     args["model_options"], is_model_options=True)
+            stage_sigmas = sigmas.new_tensor(schedule)
+            args["model_options"] = layout.options(args.get("model_options", {}), stage_sigmas)
             try:
-                out = executor(guard, sigmas.new_tensor(schedule), args, step_callback, stage_noise, latent, None, disable_pbar)
+                with layout.at_size(guider, size):
+                    out = executor(guard, stage_sigmas, args, step_callback, stage_noise, latent, None, disable_pbar)
             except _Done as signal:
                 if callback is not None:
                     total = done + len(schedule) - 1
@@ -354,11 +359,11 @@ def make_wrapper(scale, switch_sigma, mode="fixed", tolerance=0.01, stats=None, 
             sigma, old_size, per_step = schedule[index], size, guard.per_step
             done += index
             stage += 1
-            size = small_size(full, side)
-            stage_noise = noise if size == full else spectral.low_band(noise, size, pack)
+            size = layout.small_size(side)
+            stage_noise = noise if size == full else layout.low_band(noise, size)
             if resize_map is not None:
                 state = remap(state, answer, sigma, resize_map)
-            state, aligned = spectral.expand(state, sigma, stage_noise, pack)
+            state, aligned = layout.expand(state, answer, sigma, stage_noise, old_size, size)
             path.append("%dx%d at step %d (sigma %.3f -> %.3f)" % (size + (done + 1, sigma, aligned)))
             remaining = [s for s in later if s < sigma - 1e-6]
             if tail == "shifted":
