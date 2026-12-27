@@ -47,7 +47,8 @@ class SpectralGrow:
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "model_patches/sampling"
-    DESCRIPTION = ("Put it between the model (after the LoRAs) and any KSampler. Text-to-image on flow models only; "
+    DESCRIPTION = ("Put it between the model (after the LoRAs) and any KSampler. Text-to-image on flow models, "
+                   "and MiniMax H3 video from text or references; "
                    "img2img, inpaint and ControlNet runs go through unchanged.")
 
     def patch(self, model, scale, switch_sigma, enabled, mode="fixed", tolerance=0.01, early_substeps=1,

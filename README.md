@@ -4,7 +4,7 @@
 
 # Spectral Grow for ComfyUI
 
-**One node that makes MOSS-Image sample 1.4 to 1.9 times faster, and Qwen-Image 2.1 1.4 to 1.8 times, with or without a turbo LoRA, using the samplers you already use.**
+**One node that makes MOSS-Image sample 1.4 to 1.9 times faster, Qwen-Image 2.1 1.4 to 1.8 times, and MiniMax H3 video about 2 times, using the samplers you already use.**
 
 The first denoising steps decide the layout, not the fine detail, so they do not need the full resolution. Spectral Grow runs them on a smaller latent and enlarges it while the sampler is still running.
 
@@ -78,6 +78,17 @@ Text encoding, VAE decoding and a hires second pass take as long as before.
 
 Six frames with the node in the first row, two in the second, one in the third. We saw no ghost contours in the 25-step frames; with the turbo LoRA one shop sign came out misspelled. Below 2048 × 2048 at CFG 1 the gain is small, and simply using 17 steps costs about the same.
 
+### MiniMax H3 video
+
+864 × 480, 124 frames with audio, a Ref2VA int8 checkpoint with an 8-step turbo merged in, `euler` / `simple`, shift 12 / 3, `fixed` mode:
+
+| `switch_sigma` | Without | With | Faster |
+|---|---|---|---|
+| 0.90 | 21.8–23.1 s | 11.0–11.9 s | 1.9–2.0× |
+| 0.80 | 21.8–23.1 s | 9.1–9.7 s | 2.3–2.5× |
+
+Only the height and width of the video grow; frames and audio keep their length. Two scenes on two seeds each, one of them with a reference image. We saw no ghost contours. A speech recognizer read the spoken line the same with and without the node; in one of five clips a few stray words followed it. A 15-second clip took 64 s with the node; it was not timed without it.
+
 ## What it costs
 
 **Composition holds up.** In full-length scenes with one, two and three people, poses, clothes and interaction followed the prompt. One of four seeds of the three-person scene came out worse than without the node.
@@ -149,20 +160,22 @@ The idea comes from [Spectral Tracing](https://bchao1.github.io/spectral-tracing
 
 ## Limits
 
-The node speeds up plain text-to-image. These runs pass through unchanged, and the console says why (`stock run: ...`):
+The node speeds up plain text-to-image, and MiniMax H3 video from text or references. These runs pass through unchanged, and the console says why (`stock run: ...`):
 
 - `denoise` below 1 or a later start step, such as a hires second pass
 - inpainting with a noise mask
 - ControlNet, area, mask and GLIGEN conditioning
 - models that are not plain flow matching
+- MiniMax H3 with first, last or guide frames, or with context windows
+- other video models
 
-`auto` follows the image on Flux 2 latents, the format MOSS-Image uses. On Qwen-Image 2.1 it makes one jump from half size at sigma 0.68 and always uses `renoise` 0.90; `scale`, `switch_sigma` and `tolerance` have no effect there. With other latent formats the node falls back to `fixed`.
+`auto` follows the image on Flux 2 latents, the format MOSS-Image uses. On Qwen-Image 2.1 it makes one jump from half size at sigma 0.68 and always uses `renoise` 0.90; `scale`, `switch_sigma` and `tolerance` have no effect there. With other latent formats, MiniMax H3 among them, the node falls back to `fixed`.
 
 | | |
 |---|---|
-| **Tried on the GPU** | MOSS-Image SFT, with and without a turbo LoRA; `euler`, `exp_heun_2_x0_sde` and `er_sde`; the three sampler nodes named above. Qwen-Image 2.1 with `euler` and `KSampler`, with and without a turbo LoRA |
-| **CPU tests only** | `heun`, `exp_heun_2_x0`, `res_multistep`, `dpmpp_2m`, `euler_ancestral` |
-| **Not tried** | FLUX.2, other GPUs, 2048 × 2048 without a turbo LoRA |
+| **Tried on the GPU** | MOSS-Image SFT, with and without a turbo LoRA; `euler`, `exp_heun_2_x0_sde` and `er_sde`; the three sampler nodes named above. Qwen-Image 2.1 with `euler` and `KSampler`, with and without a turbo LoRA. MiniMax H3 Ref2VA with `euler` (8 steps) and one clip with `res_multistep` (20 steps) |
+| **CPU tests only** | `heun`, `exp_heun_2_x0`, `dpmpp_2m`, `euler_ancestral` |
+| **Not tried** | FLUX.2, MiniMax H3 above 864 × 480 or with video and audio references, other GPUs, 2048 × 2048 without a turbo LoRA |
 
 ## Development
 
